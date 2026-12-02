@@ -44,6 +44,9 @@ const scratch = {
   forced: new Int8Array(0),
   fillMark: new Int32Array(0),
   cnt: new Float64Array(0),
+  freqF: new Float64Array(0),
+  freqB: new Float64Array(0),
+  freqOut: new Float64Array(0),
 };
 
 function growScratch(L, k) {
@@ -62,6 +65,13 @@ function growScratch(L, k) {
   if (scratch.cnt.length < (k + 1) * (L + 1)) {
     scratch.cnt = new Float64Array((k + 1) * (L + 1));
   }
+  if (scratch.freqF.length < (k + 1) * (L + 1)) {
+    scratch.freqF = new Float64Array((k + 1) * (L + 1));
+  }
+  if (scratch.freqB.length < (k + 1) * (L + 2)) {
+    scratch.freqB = new Float64Array((k + 1) * (L + 2));
+  }
+  if (scratch.freqOut.length < L) scratch.freqOut = new Float64Array(L);
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +224,96 @@ function countPlacements(line, clue, cap) {
     }
   }
   return cnt[k * W1 + L];
+}
+
+// For one line, work out how often each cell is filled over all placements
+// of the clue that respect the cells already known (counted with the same
+// forward/backward recurrences as countPlacements, capped so the counts fit
+// in a double). Returns the unknown cell whose fill frequency is farthest
+// from a half — the most lopsided guess, so following the majority value
+// first is the likeliest path to a solution — and that majority value.
+// Returns null when the line has no placement or no unknown cell.
+function lineBranchCell(line, clue) {
+  const L = line.length;
+  const k = clue.length;
+  const W1 = L + 1;
+  const W2 = L + 2;
+  growScratch(L, k);
+  const emptyBefore = scratch.emptyBefore;
+  const filledBefore = scratch.filledBefore;
+  const F = scratch.freqF;
+  const B = scratch.freqB;
+  const freq = scratch.freqOut;
+  for (let i = 0; i < L; i++) {
+    emptyBefore[i + 1] = emptyBefore[i] + (line[i] === EMPTY ? 1 : 0);
+    filledBefore[i + 1] = filledBefore[i] + (line[i] === FILLED ? 1 : 0);
+  }
+  const noEmpty = (a, b) => emptyBefore[b] - emptyBefore[a] === 0;
+  const noFilled = (a, b) => filledBefore[b] - filledBefore[a] === 0;
+  const CAP = 1e15;
+  for (let i = 0; i <= L; i++) F[i] = noFilled(0, i) ? 1 : 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * W1;
+    const prev = (j - 1) * W1;
+    for (let i = 1; i <= L; i++) {
+      let v = 0;
+      if (line[i - 1] !== FILLED) v += F[base + i - 1];
+      const s = i - len;
+      if (s >= 0 && noEmpty(s, i)) {
+        if (j === 1) v += F[s];
+        else if (s >= 1 && line[s - 1] !== FILLED) v += F[prev + s - 1];
+      }
+      F[base + i] = v > CAP ? CAP : v;
+    }
+  }
+  const total = F[k * W1 + L];
+  if (total <= 0) return null;
+  for (let i = 0; i <= L; i++) B[k * W2 + i] = noFilled(i, L) ? 1 : 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    const base = j * W2;
+    const next = (j + 1) * W2;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = 0;
+      if (line[i] !== FILLED) v += B[base + i + 1];
+      const e = i + len;
+      if (e <= L && noEmpty(i, e)) {
+        if (j === k - 1) v += B[k * W2 + e];
+        else if (e < L && line[e] !== FILLED) v += B[next + e + 1];
+      }
+      B[base + i] = v > CAP ? CAP : v;
+    }
+  }
+  freq.fill(0, 0, L);
+  for (let j = 0; j < k; j++) {
+    const len = clue[j];
+    for (let s = 0; s + len <= L; s++) {
+      if (!noEmpty(s, s + len)) continue;
+      const pre = j === 0
+        ? (noFilled(0, s) ? 1 : 0)
+        : (s >= 1 && line[s - 1] !== FILLED ? F[j * W1 + s - 1] : 0);
+      if (!pre) continue;
+      const e = s + len;
+      const suf = j === k - 1
+        ? (noFilled(e, L) ? 1 : 0)
+        : (e < L && line[e] !== FILLED ? B[(j + 1) * W2 + e + 1] : 0);
+      if (!suf) continue;
+      const w = pre * suf;
+      for (let c = s; c < e; c++) freq[c] += w;
+    }
+  }
+  let bestCell = -1;
+  let bestBias = -1;
+  let bestFreq = 0;
+  for (let c = 0; c < L; c++) {
+    if (line[c] !== UNKNOWN) continue;
+    const f = freq[c] / total;
+    const bias = Math.abs(f - 0.5);
+    if (bias > bestBias) { bestBias = bias; bestCell = c; bestFreq = f; }
+  }
+  if (bestCell < 0) return null;
+  return { cell: bestCell, value: bestFreq >= 0.5 ? FILLED : EMPTY };
 }
 
 // List every placement of one line as an array of block start positions.
@@ -395,8 +495,8 @@ function pickBranch(puzzle, grid, lineBuf) {
   let best = null;
   let considered = 0;
   for (const cand of cands) {
-    if (cand.unknown > minUnknown + 3) continue;
-    if (considered >= 16) break;
+    if (cand.unknown > minUnknown + 6) continue;
+    if (considered >= 8) break;
     considered++;
     const len = cand.isRow ? width : height;
     const clue = cand.isRow ? rows[cand.index] : cols[cand.index];
@@ -517,11 +617,12 @@ function search(puzzle, grid, budget, lineBuf, dirtyRows, dirtyCols) {
     return null;
   }
 
-  // Too many placements to list: branch on one unknown cell of the line.
-  let cell = -1;
-  for (let c = 0; c < len; c++) if (line[c] === UNKNOWN) { cell = c; break; }
-  if (cell < 0) return null;
-  for (const value of [FILLED, EMPTY]) {
+  // Too many placements to list: branch on one unknown cell of the line,
+  // the most lopsided one by fill frequency, majority value first.
+  const pick = lineBranchCell(line, clue);
+  if (!pick) return null;
+  const cell = pick.cell;
+  for (const value of [pick.value, pick.value === FILLED ? EMPTY : FILLED]) {
     if (budget.nodes >= budget.maxNodes || budget.work.count >= budget.maxWork) return null;
     const next = grid.slice();
     if (branch.isRow) {
@@ -537,7 +638,12 @@ function search(puzzle, grid, budget, lineBuf, dirtyRows, dirtyCols) {
   return null;
 }
 
-// Work budget for one puzzle, by size: bigger puzzles get more search.
+// Work budget for one puzzle, by size. Mid-size puzzles get the most:
+// probing settles them. The four 60-70-a-side puzzles keep the first
+// version's 800 nodes: measurements showed 6,000 nodes and a full probe
+// scan move them not at all (one cell rarely forces another there), so
+// extra work there only burns the 60s wall. The whole set must stay well
+// inside that wall.
 function nodeBudgetFor(width, height) {
   const cells = width * height;
   if (cells <= 700) return 4000;
@@ -553,15 +659,31 @@ function firstTryNodesFor(width, height) {
   return 200;
 }
 
+// Line analyses allowed for the first search attempt.
+function firstTryWorkFor(width, height) {
+  const cells = width * height;
+  if (cells <= 2600) return 2000000;
+  return 400000;
+}
+
 // Probe work allowance for one puzzle, by size. Probing pays off on
-// mid-size puzzles; on the biggest ones it mostly burns time, so it is
-// capped low there and the work is left for the search.
+// mid-size puzzles — on i005 it settles all but 26 cells — but on the
+// biggest ones one cell almost never forces another, so probing there is
+// skipped outright (allowance 0). Allowances below are relative to the
+// work already done, not absolute: the first attempt must not eat them.
 function probeWorkFor(width, height) {
   const cells = width * height;
   if (cells <= 700) return 30000;
   if (cells <= 1200) return 50000;
   if (cells <= 2600) return 400000;
-  return 12000;
+  return 0;
+}
+
+// Line analyses allowed for the final search attempt.
+function searchWorkFor(width, height) {
+  const cells = width * height;
+  if (cells <= 2600) return 2000000;
+  return 1000000;
 }
 
 function solvePuzzle(puzzle) {
@@ -572,21 +694,22 @@ function solvePuzzle(puzzle) {
     nodes: 0,
     maxNodes: firstTryNodesFor(width, height),
     work: { count: 0 },
-    maxWork: 2000000,
+    maxWork: firstTryWorkFor(width, height),
   };
   // First try a cheap search: easy puzzles fall out here with no probing.
   let solved = search(puzzle, grid, budget, lineBuf, null, null);
   if (solved) return solved;
   // Otherwise probe once at the root, within its own work allowance: it
   // often settles most of a mid-size grid, so the search underneath has
-  // far less to do.
-  budget.maxWork = probeWorkFor(width, height);
+  // far less to do. The allowance is relative: work already spent by the
+  // first attempt must not eat it.
+  budget.maxWork = budget.work.count + probeWorkFor(width, height);
   const probed = probe(puzzle, grid, budget);
-  budget.maxWork = 2000000;
   if (probed === 'solved') return grid;
   if (probed === 'contradiction') return grid;
   budget.nodes = 0;
   budget.maxNodes = nodeBudgetFor(width, height);
+  budget.maxWork = budget.work.count + searchWorkFor(width, height);
   solved = search(puzzle, grid, budget, lineBuf, null, null);
   return solved ?? grid;
 }
